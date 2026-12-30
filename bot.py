@@ -128,9 +128,12 @@ def positions_notional(prices):
     """{coin: signed USD notional} from /v1/positions, defensively parsed."""
     status, j = call("GET", "/v1/positions")
     out = {}
-    if status != 200:
+    if status != 200 or not isinstance(j, dict) or not isinstance(j.get("items"), list):
+        # Unknown positions are NOT flat. Returning {} here made the
+        # cycle re-order the full target on top of live positions
+        # (2026-12-29 incidents). Signal failure; caller aborts.
         log("positions status", status, json.dumps(j)[:300])
-        return out
+        return None
     for it in j.get("items", []):
         coin = SYMBOL_TO_COIN.get(it.get("symbol", ""))
         qty = float(it.get("qty", it.get("quantity", 0)) or 0)
@@ -210,6 +213,10 @@ def cycle(st):
 
     prices = {coin: kraken_closes(kp)[-1] for coin, (_, kp, _) in COINS.items()}
     current = positions_notional(prices)
+    if current is None:
+        log("positions unknown, aborting cycle without orders")
+        save_state(st)
+        return
     log("positions", {k: round(v) for k, v in current.items()})
     for coin in COINS:
         want = targets.get(coin, 0.0) * equity
