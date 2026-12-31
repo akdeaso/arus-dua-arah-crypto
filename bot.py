@@ -124,16 +124,36 @@ def save_state(st):
     os.replace(tmp, STATE_PATH)
 
 
+POSITIONS_ATTEMPTS = 5
+POSITIONS_BACKOFF = (3, 6, 10, 15)  # seconds between attempts
+
+
 def positions_notional(prices):
-    """{coin: signed USD notional} from /v1/positions, defensively parsed."""
-    status, j = call("GET", "/v1/positions")
-    out = {}
-    if status != 200 or not isinstance(j, dict) or not isinstance(j.get("items"), list):
+    """{coin: signed USD notional} from /v1/positions, defensively parsed.
+
+    Retries the read a few times within the same cycle: predicted.gg
+    intermittently drops GET /v1/positions (IncompleteRead /
+    RemoteDisconnected, 2026-12-31 latch flatten stalled for hours),
+    and one transient failure should not waste a whole cycle. If every
+    attempt fails, returns None and the caller still aborts the cycle
+    without orders (guard c30ce233 unchanged).
+    """
+    status, j = 0, {}
+    for attempt in range(1, POSITIONS_ATTEMPTS + 1):
+        status, j = call("GET", "/v1/positions")
+        if status == 200 and isinstance(j, dict) and isinstance(j.get("items"), list):
+            break
+        log("positions attempt", attempt, "of", POSITIONS_ATTEMPTS,
+            "status", status, json.dumps(j)[:300])
+        if attempt < POSITIONS_ATTEMPTS:
+            time.sleep(POSITIONS_BACKOFF[attempt - 1])
+    else:
         # Unknown positions are NOT flat. Returning {} here made the
         # cycle re-order the full target on top of live positions
         # (2026-12-29 incidents). Signal failure; caller aborts.
-        log("positions status", status, json.dumps(j)[:300])
+        log("positions read failed after", POSITIONS_ATTEMPTS, "attempts")
         return None
+    out = {}
     for it in j.get("items", []):
         coin = SYMBOL_TO_COIN.get(it.get("symbol", ""))
         qty = float(it.get("qty", it.get("quantity", 0)) or 0)
